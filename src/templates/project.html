@@ -1,0 +1,352 @@
+﻿<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Project {{ project_id }}</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body class="app-chat-layout">
+  <div class="app-shell" id="app-shell">
+    <aside class="left-rail">
+      <div class="rail-head">
+        <h2>Drafter</h2>
+      </div>
+
+      <div class="rail-block">
+        <div class="rail-title">Sessions</div>
+        <form method="post" action="/projects" class="session-create">
+          <input type="text" name="project_id" placeholder="New session" required />
+          <button type="submit" aria-label="Create session">+</button>
+        </form>
+        <div class="session-list">
+          {% for p in projects %}
+            <a class="session-item {% if p == project_id %}active{% endif %}" href="/projects/{{ p }}">{{ p }}</a>
+          {% else %}
+            <div class="muted">No sessions</div>
+          {% endfor %}
+        </div>
+        <form method="post" action="/projects/{{ project_id }}/delete" class="danger-inline" onsubmit="return confirm('Delete this session and its files?');">
+          <button type="submit" class="btn-danger">Delete Current Session</button>
+        </form>
+      </div>
+
+      <div class="rail-block">
+        <div class="rail-title">Input Files</div>
+        <form method="post" action="/projects/{{ project_id }}/upload" enctype="multipart/form-data" class="stack-form">
+          <label class="file-picker">
+            <input type="file" name="files" multiple required />
+            <span>Choose files</span>
+          </label>
+          <button type="submit">Upload</button>
+        </form>
+        <div class="file-select-list">
+          {% for f in input_files %}
+            <label class="file-check">
+              <input type="checkbox" name="include_files" value="{{ f }}" form="run-form" {% if selected_refs.get(f, True) %}checked{% endif %} />
+              <span>{{ f }}</span>
+            </label>
+          {% else %}
+            <div class="muted">No files</div>
+          {% endfor %}
+        </div>
+      </div>
+
+      <div class="rail-block">
+        <div class="rail-title">Progress Files</div>
+        <div class="progress-list compact-list">
+          {% for f in buffer_files %}
+            <button type="button" class="progress-file" data-path="{{ f }}">{{ f }}</button>
+          {% else %}
+            <div class="muted">No progress yet</div>
+          {% endfor %}
+        </div>
+      </div>
+
+      <div class="rail-block">
+        <div class="rail-title">Sample Format</div>
+        <form method="post" action="/projects/{{ project_id }}/samples/upload" enctype="multipart/form-data" class="stack-form">
+          <label class="file-picker">
+            <input type="file" name="files" multiple required />
+            <span>Add samples</span>
+          </label>
+          <button type="submit">Upload</button>
+        </form>
+        <div class="sample-list compact-list">
+          {% for f in sample_files %}
+            <form method="post" action="/projects/{{ project_id }}/samples/delete" class="sample-item" onsubmit="return confirm('Delete this sample?');">
+              <span>{{ f }}</span>
+              <input type="hidden" name="sample_file" value="{{ f }}" />
+              <button type="submit" class="mini-danger" aria-label="Delete sample">×</button>
+            </form>
+          {% else %}
+            <div class="muted">No samples</div>
+          {% endfor %}
+        </div>
+      </div>
+    </aside>
+
+    <main class="chat-main">
+      <header class="chat-topbar">
+        <div>
+          <h1>{{ project_id }}</h1>
+          <p class="muted">phase: {{ state.phase }} | checkpoint loop: {{ state.resume_loop_index }}</p>
+        </div>
+        <div class="status-chip-wrap">
+          <span class="chip" id="chip-status">status: {{ job.status }}</span>
+          <span class="chip" id="chip-elapsed">elapsed: 0s</span>
+          <button type="button" id="toggle-output" class="ghost-btn icon-btn" aria-label="View output" title="View output">⌁</button>
+        </div>
+      </header>
+
+      <div id="chatbox" class="chatbox"></div>
+
+      <section class="composer-wrap">
+        <form method="post" action="/projects/{{ project_id }}/run" class="composer-form" id="run-form">
+          <textarea name="idea_text" id="composer-text" rows="2" placeholder="Message the drafting agent..."></textarea>
+          <div class="composer-controls">
+            <div class="run-options" id="run-options">
+              <select name="run_mode">
+              <option value="new">Start New</option>
+              <option value="continue">Continue</option>
+              </select>
+              <select name="verification_mode">
+                <option value="skip">No verify</option>
+                <option value="ask">Ask me</option>
+                <option value="export">Export questions</option>
+              </select>
+            </div>
+            <div class="run-actions">
+              <button type="submit" id="start-btn">Start</button>
+              <button type="button" id="skip-btn" class="btn-warn hidden">Skip</button>
+              <button type="submit" id="stop-btn" formaction="/projects/{{ project_id }}/stop" formmethod="post" class="btn-danger hidden">Stop</button>
+            </div>
+          </div>
+        </form>
+      </section>
+
+    </main>
+
+    <aside class="output-side" id="output-side">
+      <div class="output-side-head">
+        <div>
+          <strong id="output-title">Output</strong>
+          <span id="output-subtitle">Final proposal</span>
+        </div>
+        <button type="button" id="close-output" class="ghost-btn sm">Close</button>
+      </div>
+      <pre id="outputbox" class="logbox side"></pre>
+    </aside>
+  </div>
+
+<script>
+const projectId = "{{ project_id }}";
+let knownLogs = [];
+const stepStartTimes = new Map();
+
+function classifyRow(line) {
+  if (line.startsWith('[qa] awaiting user input:')) return {role: 'agent qa', tag: 'AI'};
+  if (line.startsWith('[qa] user answered:')) return {role: 'user qa', tag: 'YOU'};
+  const userLike = line.startsWith('User ') || line.startsWith('Stop requested');
+  if (userLike) return {role: 'user', tag: 'YOU'};
+  if (line.startsWith('ERROR')) return {role: 'error', tag: 'ERR'};
+  if (line.startsWith('[tool]')) return {role: 'tool', tag: 'TOOL'};
+  if (line.startsWith('SPIN_START|') || line.startsWith('SPIN_NOTE|') || line.startsWith('SPIN_END|')) return {role: 'step', tag: 'STEP'};
+  return {role: 'agent', tag: 'AGENT'};
+}
+
+function isMainStage(line) {
+  return /^\[(orchestrator|dispatch|init|resume|round|agent:lead|gate|paused|completed)/i.test(line);
+}
+
+function formatDuration(ms) {
+  const totalSeconds = Math.max(0, Math.floor(ms / 1000));
+  if (totalSeconds < 60) return `${totalSeconds}s`;
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${minutes}m ${seconds.toString().padStart(2, '0')}s`;
+}
+
+function findActiveStepIndex(logs) {
+  let active = -1;
+  const endedLabels = new Set();
+  for (let i = logs.length - 1; i >= 0; i--) {
+    const line = logs[i];
+    if (line.startsWith('SPIN_END|')) {
+      endedLabels.add(line.split('|')[1] || 'step');
+      continue;
+    }
+    if (line.startsWith('SPIN_START|')) {
+      const label = line.split('|')[1] || 'step';
+      if (!endedLabels.has(label)) {
+        active = i;
+        break;
+      }
+    }
+  }
+  return active;
+}
+
+function formatRowText(line, index, activeStepIndex) {
+  if (line.startsWith('[qa] awaiting user input:')) {
+    return line.replace('[qa] awaiting user input:', '').trim();
+  }
+  if (line.startsWith('[qa] user answered:')) {
+    return line.replace('[qa] user answered:', '').trim();
+  }
+  if (line.startsWith('SPIN_START|')) {
+    const parts = line.split('|');
+    const label = parts[1] || 'step';
+    if (index !== activeStepIndex) {
+      return `Started ${label}`;
+    }
+    const key = `${index}:${line}`;
+    if (!stepStartTimes.has(key)) stepStartTimes.set(key, Date.now());
+    const elapsed = formatDuration(Date.now() - stepStartTimes.get(key));
+    return `Running ${label} for ${elapsed}`;
+  }
+  if (line.startsWith('SPIN_NOTE|')) {
+    const parts = line.split('|');
+    return parts.slice(2).join('|').trim() || 'Working...';
+  }
+  if (line.startsWith('SPIN_END|')) {
+    const parts = line.split('|');
+    const label = parts[1] || 'step';
+    const elapsed = parts[2] || '';
+    const summary = parts.slice(3).join('|');
+    return `Finished ${label}${elapsed ? ` in ${elapsed}` : ''}${summary ? `\n${summary}` : ''}`;
+  }
+  return line;
+}
+
+function formatStageText(line) {
+  const match = line.match(/^\[([^\]]+)\]\s*(.*)$/);
+  if (!match) return line;
+  const label = match[1].replace(/_/g, " ");
+  const detail = match[2] || "";
+  return detail ? `${label} · ${detail}` : label;
+}
+
+function renderChat(logs) {
+  const box = document.getElementById('chatbox');
+  box.innerHTML = '';
+  const activeStepIndex = findActiveStepIndex(logs);
+  logs.forEach((line, index) => {
+    const row = document.createElement('div');
+    const cls = classifyRow(line);
+    row.className = `stream-row ${cls.role}`;
+    if (line.startsWith('SPIN_START|') || line.startsWith('SPIN_NOTE|') || line.startsWith('SPIN_END|')) {
+      row.classList.add('spin-row');
+    }
+    if (isMainStage(line)) {
+      row.classList.add('stage-main');
+    } else if (line.startsWith('SPIN_START|') || line.startsWith('SPIN_NOTE|') || line.startsWith('SPIN_END|') || line.startsWith('[tool]')) {
+      row.classList.add('stage-sub');
+    }
+    const tag = document.createElement('span');
+    tag.className = 'stream-tag';
+    tag.textContent = cls.tag;
+    const content = document.createElement('span');
+    content.className = 'stream-text';
+    content.textContent = isMainStage(line) ? formatStageText(line) : formatRowText(line, index, activeStepIndex);
+    if (index === activeStepIndex && line.startsWith('SPIN_START|')) {
+      row.classList.add('active-step');
+    }
+    row.appendChild(tag);
+    row.appendChild(content);
+    box.appendChild(row);
+  });
+  box.scrollTop = box.scrollHeight;
+}
+
+async function pollStatus() {
+  try {
+    const res = await fetch(`/projects/${projectId}/status`);
+    const data = await res.json();
+    document.getElementById('chip-status').textContent = `status: ${data.status}`;
+    document.getElementById('chip-elapsed').textContent = `elapsed: ${formatDuration((data.elapsed_active || 0) * 1000)}`;
+    const logs = data.logs || [];
+    if (JSON.stringify(logs) !== JSON.stringify(knownLogs) || data.status === 'running') {
+      knownLogs = logs;
+      renderChat(logs);
+    }
+    const runForm = document.getElementById('run-form');
+    const composerText = document.getElementById('composer-text');
+    const runOptions = document.getElementById('run-options');
+    const startBtn = document.getElementById('start-btn');
+    const skipBtn = document.getElementById('skip-btn');
+    const stopBtn = document.getElementById('stop-btn');
+    const isRunning = data.status === 'running';
+    const isWaiting = data.status === 'waiting_input';
+    runOptions.classList.toggle('hidden', isRunning || isWaiting);
+    startBtn.classList.toggle('hidden', isRunning);
+    skipBtn.classList.toggle('hidden', !isWaiting);
+    stopBtn.classList.toggle('hidden', !(isRunning || isWaiting));
+    if (data.awaiting_input) {
+      runForm.action = `/projects/${projectId}/answer`;
+      composerText.name = 'answer_text';
+      composerText.required = true;
+      composerText.placeholder = 'Answer the question above...';
+      startBtn.textContent = 'Submit';
+    } else {
+      runForm.action = `/projects/${projectId}/run`;
+      composerText.name = 'idea_text';
+      composerText.required = false;
+      composerText.placeholder = 'Message the drafting agent...';
+      startBtn.textContent = 'Start';
+    }
+  } catch (e) {}
+}
+setInterval(pollStatus, 1200);
+pollStatus();
+
+async function loadOutput() {
+  const res = await fetch(`/projects/${projectId}/output`);
+  const data = await res.json();
+  document.getElementById('output-title').textContent = 'Output';
+  document.getElementById('output-subtitle').textContent = 'Final proposal';
+  document.getElementById('outputbox').textContent = data.content || '';
+}
+
+async function loadProgressFile(path) {
+  const res = await fetch(`/projects/${projectId}/buffer-file?path=${encodeURIComponent(path)}`);
+  const data = await res.json();
+  document.getElementById('output-title').textContent = 'Progress File';
+  document.getElementById('output-subtitle').textContent = data.name || path;
+  document.getElementById('outputbox').textContent = data.content || '';
+}
+
+const appShell = document.getElementById('app-shell');
+const openBtn = document.getElementById('toggle-output');
+const closeBtn = document.getElementById('close-output');
+const skipBtn = document.getElementById('skip-btn');
+const runForm = document.getElementById('run-form');
+const composerText = document.getElementById('composer-text');
+if (skipBtn) {
+  skipBtn.addEventListener('click', () => {
+    runForm.action = `/projects/${projectId}/answer`;
+    composerText.name = 'answer_text';
+    composerText.value = '[SKIPPED]';
+    runForm.submit();
+  });
+}
+if (openBtn) {
+  openBtn.addEventListener('click', async () => {
+    appShell.classList.add('output-open');
+    await loadOutput();
+  });
+}
+if (closeBtn) {
+  closeBtn.addEventListener('click', () => {
+    appShell.classList.remove('output-open');
+  });
+}
+document.querySelectorAll('.progress-file').forEach((btn) => {
+  btn.addEventListener('click', async () => {
+    appShell.classList.add('output-open');
+    await loadProgressFile(btn.dataset.path);
+  });
+});
+</script>
+</body>
+</html>

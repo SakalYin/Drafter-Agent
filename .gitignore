@@ -1,0 +1,6 @@
+models/
+.env
+output/*
+input/*
+projects/*
+samples/*
